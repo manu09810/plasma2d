@@ -1,0 +1,11 @@
+/// `demo`: the playground window (`demo.main`) and the benchmark (`demo.bench.main`).
+Package {
+    name: "demo"
+    entry: "demo.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "plasma" },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+}

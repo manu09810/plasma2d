@@ -1,0 +1,703 @@
+namespace plasma
+
+/// Overlap left in place on purpose, in metres, so resting contacts don't flicker.
+pub const SLOP: f32 = 0.0005
+/// Shapes closer than this already count as touching.
+const NEAR: f32 = 0.02
+/// The fastest an overlap is pushed apart, in m/s.
+const MAX_PUSH: f32 = 4.0
+/// Impacts slower than this don't bounce, in m/s.
+const BOUNCE_MIN: f32 = 1.0
+
+/// A rigid body. `im` and `ii` are inverse mass and inverse inertia: both 0 for a static body.
+@derive(Copy)
+pub struct Body {
+    pub pos: V2 = V2 {}
+    /// Cosine and sine of the angle.
+    pub c: f32 = 1.0
+    pub s: f32 = 0.0
+    pub vel: V2 = V2 {}
+    pub spin: f32 = 0.0
+    pub im: f32 = 0.0
+    pub ii: f32 = 0.0
+    pub friction: f32 = 0.6
+    pub bounce: f32 = 0.0
+    /// Share of speed and spin lost per second, like air drag. 0 loses none.
+    pub damping: f32 = 0.0
+    /// A ghost touches nothing. It can still hold joints.
+    pub ghost: bool = false
+    /// Bodies that share a group other than 0 don't touch each other, such as the links of a rope.
+    pub group: u32 = 0
+    /// Free for the program's own use, such as a colour.
+    pub tag: u32 = 0
+    /// Movement and turn since the start of the step.
+    priv dp: V2 = V2 {}
+    priv dc: f32 = 1.0
+    priv ds: f32 = 0.0
+}
+
+/// Everything about a new body that has a sensible default.
+@derive(Copy)
+pub struct Material {
+    /// Mass per square metre. 0 makes the body static.
+    pub density: f32 = 1.0
+    pub friction: f32 = 0.6
+    pub bounce: f32 = 0.0
+    pub angle: f32 = 0.0
+    pub damping: f32 = 0.0
+    pub group: u32 = 0
+    pub tag: u32 = 0
+}
+
+@derive(Copy)
+priv struct Point {
+    ra: V2 = V2 {}
+    rb: V2 = V2 {}
+    /// Separation with the anchors' own offset taken out.
+    adj: f32 = 0.0
+    mass_n: f32 = 0.0
+    mass_t: f32 = 0.0
+    jn: f32 = 0.0
+    jt: f32 = 0.0
+    /// The largest normal impulse this step: 0 means the point never really touched.
+    peak: f32 = 0.0
+    approach: f32 = 0.0
+    id: u32 = 0
+}
+
+@derive(Copy)
+priv struct Contact {
+    key: u64
+    a: u64
+    b: u64
+    n: V2
+    friction: f32
+    bounce: f32
+    soft: Soft
+    count: u64
+    pts: [Point; 2] = [Point {}, Point {}]
+}
+
+/// A constraint that behaves like a damped spring, whatever the time step.
+@derive(Copy)
+priv struct Soft { bias: f32 = 0.0, mass: f32 = 1.0, impulse: f32 = 0.0 }
+
+priv fn Soft.new(hertz: f32, zeta: f32, h: f32) -> Soft {
+    if hertz <= 0.0 { return Soft {} }
+    let om = std.f32.TAU * hertz
+    let a1 = 2.0 * zeta + h * om
+    let a2 = h * om * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { bias: om / a1, mass: a2 * a3, impulse: a3 }
+}
+
+@derive(Copy, Eq)
+pub enum JointKind {
+    /// Holds two points together: a hinge.
+    Pin
+    /// Holds two points at a distance: a rod, or a spring when `hertz` is low.
+    Rod
+    /// Stops two points getting further apart than `length`, and lets them get closer.
+    Rope
+}
+
+@derive(Copy)
+pub struct Joint {
+    pub kind: JointKind
+    pub a: u64
+    pub b: u64
+    /// Anchors in each body's own frame.
+    pub la: V2
+    pub lb: V2
+    pub length: f32 = 0.0
+    /// Stiffness. 60 is rigid, 2 to 8 is springy.
+    pub hertz: f32 = 60.0
+    pub zeta: f32 = 2.0
+    /// The most force it can apply, in newtons.
+    pub max_force: f32 = 1.0e30
+    /// How strongly a pin springs back to the angle it was made at, in bounces per second.
+    /// 0 turns freely. A little makes a chain bend like a cable.
+    pub bend_hertz: f32 = 0.0
+    pub bend_zeta: f32 = 1.0
+    /// False once removed. Its index stays valid.
+    pub on: bool = true
+    priv ra: V2 = V2 {}
+    priv rb: V2 = V2 {}
+    priv d0: V2 = V2 {}
+    priv imp: V2 = V2 {}
+    /// Cosine and sine of the angle from `a` to `b` when it was made, and the bending impulse.
+    priv rest: V2 = V2 { x: 1.0, y: 0.0 }
+    priv twist: f32 = 0.0
+}
+
+/// The bodies, their shapes and what connects them.
+pub struct World {
+    pub gravity: V2 = V2 { x: 0.0, y: -10.0 }
+    /// Solver passes per step. More is stiffer and slower.
+    pub substeps: u64 = 4
+    pub bodies: Vec<Body> = []
+    /// Shapes in each body's frame, and the same shapes in the world.
+    pub shapes: Vec<Shape> = []
+    pub hulls: Vec<Shape> = []
+    pub joints: Vec<Joint> = []
+    /// The joint that holds what the pointer grabbed, once there has been one.
+    priv hand: Option<u64> = .None
+    priv contacts: Vec<Contact> = []
+    priv old: Vec<Contact> = []
+    priv pairs: Vec<u64> = []
+    priv order: Vec<u64> = []
+    priv lo: Vec<V2> = []
+    priv hi: Vec<V2> = []
+}
+
+pub fn World.new(gravity: V2) -> World { World { gravity } }
+
+/// Adds a body and returns its index, which never changes.
+pub fn World.add(mut w: World, shape: Shape, at: V2, m: Material) -> u64 {
+    let id = w.bodies.len()
+    let mass = shape.area() * m.density
+    let inertia = mass * shape.unit_inertia()
+    let b = Body { pos: at, c: m.angle.cos(), s: m.angle.sin(), friction: m.friction, bounce: m.bounce, damping: m.damping, group: m.group, tag: m.tag }
+    if mass > 0.0 { b.im = 1.0 / mass; b.ii = 1.0 / inertia }
+    w.bodies.push(b)
+    w.shapes.push(shape)
+    w.hulls.push(shape)
+    w.order.push(id)
+    w.lo.push(V2 {})
+    w.hi.push(V2 {})
+    w.refresh(id)
+    id
+}
+
+/// Adds a body that never moves.
+pub fn World.add_static(mut w: World, shape: Shape, at: V2, m: Material) -> u64 {
+    w.add(shape, at, Material { density: 0.0, ..m })
+}
+
+/// Recomputes the world-space shape of body `i` after moving it by hand.
+pub fn World.refresh(mut w: World, i: u64) {
+    let p = w.bodies[i].pos
+    let c = w.bodies[i].c
+    let s = w.bodies[i].s
+    w.hulls[i].center = p
+    for k in 0..w.shapes[i].n {
+        w.hulls[i].verts[k] = w.shapes[i].verts[k].rotate(c, s).add(p)
+        w.hulls[i].normals[k] = w.shapes[i].normals[k].rotate(c, s)
+    }
+}
+
+priv fn World.local(w: World, i: u64, p: V2) -> V2 {
+    p.sub(w.bodies[i].pos).rotate(w.bodies[i].c, -w.bodies[i].s)
+}
+
+/// Cosine and sine of the angle from body `a` to body `b`.
+priv fn World.turn_between(w: World, a: u64, b: u64) -> V2 {
+    V2.new(w.bodies[b].c, w.bodies[b].s).rotate(w.bodies[a].c, -w.bodies[a].s)
+}
+
+/// Hinges bodies `a` and `b` together at world point `at`.
+pub fn World.pin(mut w: World, a: u64, b: u64, at: V2) -> u64 {
+    w.joints.push(Joint { kind: .Pin, a, b, la: w.local(a, at), lb: w.local(b, at), rest: w.turn_between(a, b) })
+    w.joints.len() - 1
+}
+
+/// Joins two world points with a rod of their current distance.
+pub fn World.rod(mut w: World, a: u64, b: u64, pa: V2, pb: V2) -> u64 {
+    w.joints.push(Joint { kind: .Rod, a, b, la: w.local(a, pa), lb: w.local(b, pb), length: pb.sub(pa).length() })
+    w.joints.len() - 1
+}
+
+/// Keeps two points within `length` metres. Run one along a chain that holds something heavy:
+/// light links alone would stretch.
+pub fn World.rope(mut w: World, a: u64, b: u64, pa: V2, pb: V2, length: f32) -> u64 {
+    let j = w.rod(a, b, pa, pb)
+    w.joints[j].kind = .Rope
+    w.joints[j].length = length
+    j
+}
+
+/// Like `rod`, but springy: `hertz` bounces per second, `zeta` 1 for no overshoot.
+pub fn World.spring(mut w: World, a: u64, b: u64, pa: V2, pb: V2, hertz: f32, zeta: f32) -> u64 {
+    let j = w.rod(a, b, pa, pb)
+    w.joints[j].hertz = hertz
+    w.joints[j].zeta = zeta
+    j
+}
+
+/// The moving body under a world point.
+pub fn World.pick(w: World, p: V2) -> Option<u64> {
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].im > 0.0 && w.hulls[i].contains(p) { return .Some(i) }
+    }
+    .None
+}
+
+/// Grabs the moving body under `p` with a soft pull, for dragging with a pointer.
+/// Returns false when nothing is there.
+pub fn World.grab(mut w: World, p: V2) -> bool {
+    let .Some(b) = w.pick(p) else { return false }
+    let j = match w.hand {
+        .Some(j) => j
+        .None => {
+            let h = w.add_static(Shape.circle(0.01), p, Material {})
+            w.bodies[h].ghost = true
+            w.pin(h, b, p)
+        }
+    }
+    w.hand = .Some(j)
+    w.bodies[w.joints[j].a].pos = p
+    w.joints[j].b = b
+    w.joints[j].lb = w.local(b, p)
+    w.joints[j].imp = V2 {}
+    w.joints[j].hertz = 5.0
+    w.joints[j].zeta = 0.7
+    w.joints[j].max_force = 1000.0 / w.bodies[b].im
+    w.joints[j].on = true
+    true
+}
+
+/// What an active `grab` holds: the body, where the pointer is, and the point it pulls.
+@derive(Copy)
+pub struct Held { pub body: u64, pub pointer: V2, pub point: V2 }
+
+pub fn World.held(w: World) -> Option<Held> {
+    let .Some(i) = w.hand else { return .None }
+    let j = w.joints[i]
+    if !j.on { return .None }
+    let b = w.bodies[j.b]
+    .Some(Held { body: j.b, pointer: w.bodies[j.a].pos, point: b.pos.add(j.lb.rotate(b.c, b.s)) })
+}
+
+/// Moves the pointer of an active `grab`.
+pub fn World.drag(mut w: World, p: V2) {
+    if w.hand is .Some(j) { w.bodies[w.joints[j].a].pos = p }
+}
+
+/// Lets go of the grabbed body, which keeps its speed.
+pub fn World.drop_grab(mut w: World) {
+    if w.hand is .Some(j) { w.joints[j].on = false }
+}
+
+/// Pushes everything within `radius` of `at` outwards. `speed` is the speed gained at the centre.
+pub fn World.explode(mut w: World, at: V2, radius: f32, speed: f32) {
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].im <= 0.0 { continue }
+        let d = w.bodies[i].pos.sub(at)
+        let len = d.length()
+        if len >= radius { continue }
+        let dir = if len > 1.0e-4 { d.scale(1.0 / len) } else { V2.new(0.0, 1.0) }
+        w.bodies[i].vel = w.bodies[i].vel.add(dir.scale(speed * (1.0 - len / radius)))
+    }
+}
+
+/// How many bodies can move.
+pub fn World.moving(w: World) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.bodies.len() { if w.bodies[i].im > 0.0 { n += 1 } }
+    n
+}
+
+/// The average position of the bodies that can move.
+pub fn World.middle(w: World) -> V2 {
+    let sum = V2 {}
+    for i in 0..w.bodies.len() { if w.bodies[i].im > 0.0 { sum = sum.add(w.bodies[i].pos) } }
+    sum.scale(1.0 / std.num.max(w.moving(), 1).to_f32())
+}
+
+/// How many pairs are touching.
+pub fn World.contact_count(w: World) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.contacts.len() {
+        if w.contacts[i].pts[0].jn > 0.0 || w.contacts[i].pts[1].jn > 0.0 { n += 1 }
+    }
+    n
+}
+
+/// Kinetic plus potential energy of the moving bodies, in joules.
+pub fn World.energy(w: World) -> f32 {
+    let e: f32 = 0.0
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.im > 0.0 { e += (0.5 * b.vel.dot(b.vel) - w.gravity.dot(b.pos)) / b.im + 0.5 * b.spin * b.spin / b.ii }
+    }
+    e
+}
+
+/// Advances the world by `dt` seconds. Use a fixed `dt` such as 1/60.
+pub fn World.step(mut w: World, dt: f32) {
+    if !(dt > 0.0) || w.substeps == 0 { return }
+    let h = dt / w.substeps.to_f32()
+    w.find_pairs(dt)
+    w.find_contacts(dt, h)
+    w.prepare_joints()
+    for _ in 0..w.substeps {
+        w.integrate_velocities(h)
+        w.warm_joints()
+        w.warm_contacts()
+        w.solve_joints(h, true)
+        w.solve_contacts(h, true)
+        w.integrate_positions(h)
+        w.solve_joints(h, false)
+        w.solve_contacts(h, false)
+    }
+    w.bounce_contacts()
+    for i in 0..w.bodies.len() { if w.bodies[i].im > 0.0 { w.refresh(i) } }
+}
+
+/// Sweep and prune along x. The order barely changes between steps, so an insertion sort is
+/// close to linear.
+priv fn World.find_pairs(mut w: World, dt: f32) {
+    let n = w.bodies.len()
+    for i in 0..n {
+        let reach = NEAR + w.bodies[i].vel.length() * dt
+        let lo = w.hulls[i].center
+        let hi = lo
+        if w.hulls[i].n == 0 {
+            let r = w.hulls[i].radius
+            lo = V2.new(lo.x - r, lo.y - r)
+            hi = V2.new(hi.x + r, hi.y + r)
+        } else {
+            for k in 0..w.hulls[i].n {
+                let p = w.hulls[i].verts[k]
+                lo = V2.new(std.f32.min(lo.x, p.x), std.f32.min(lo.y, p.y))
+                hi = V2.new(std.f32.max(hi.x, p.x), std.f32.max(hi.y, p.y))
+            }
+        }
+        w.lo[i] = V2.new(lo.x - reach, lo.y - reach)
+        w.hi[i] = V2.new(hi.x + reach, hi.y + reach)
+    }
+    for i in 1..n {
+        let id = w.order[i]
+        let x = w.lo[id].x
+        let j = i
+        while j > 0 && w.lo[w.order[j - 1]].x > x {
+            w.order[j] = w.order[j - 1]
+            j -= 1
+        }
+        w.order[j] = id
+    }
+    w.pairs.clear()
+    for i in 0..n {
+        let a = w.order[i]
+        let lo = w.lo[a]
+        let hi = w.hi[a]
+        let still = w.bodies[a].im == 0.0
+        if w.bodies[a].ghost { continue }
+        for j in (i + 1)..n {
+            let b = w.order[j]
+            if w.lo[b].x > hi.x { break }
+            if w.lo[b].y > hi.y || w.hi[b].y < lo.y { continue }
+            if (still && w.bodies[b].im == 0.0) || w.bodies[b].ghost { continue }
+            if w.bodies[a].group != 0 && w.bodies[a].group == w.bodies[b].group { continue }
+            w.pairs.push(if a < b { a * 4294967296 + b } else { b * 4294967296 + a })
+        }
+    }
+    // Sorted pairs make the result independent of the sweep and let old contacts merge in order.
+    w.pairs.sort()
+}
+
+priv fn World.pinned(w: World, a: u64, b: u64) -> bool {
+    for i in 0..w.joints.len() {
+        let j = w.joints[i]
+        if j.on && j.kind == .Pin && ((j.a == a && j.b == b) || (j.a == b && j.b == a)) { return true }
+    }
+    false
+}
+
+priv fn World.find_contacts(mut w: World, dt: f32, h: f32) {
+    std.mem.swap(mut w.contacts, mut w.old)
+    w.contacts.clear()
+    let hz = std.f32.min(30.0, 0.25 / h)
+    let soft = Soft.new(hz, 10.0, h)
+    let soft_static = Soft.new(2.0 * hz, 10.0, h)
+    let cursor: u64 = 0
+    for pi in 0..w.pairs.len() {
+        let key = w.pairs[pi]
+        let a = key / 4294967296
+        let b = key % 4294967296
+        let ba = w.bodies[a]
+        let bb = w.bodies[b]
+        // Look as far ahead as the pair can travel this step, so fast bodies can't pass through.
+        let margin = NEAR + bb.vel.sub(ba.vel).length() * dt
+        let m = collide(w.hulls[a], w.hulls[b], margin)
+        if m.n == 0 || w.pinned(a, b) { continue }
+        while cursor < w.old.len() && w.old[cursor].key < key { cursor += 1 }
+        let known = cursor < w.old.len() && w.old[cursor].key == key
+        let ct = Contact {
+            key, a, b, n: m.normal, count: m.n
+            friction: (ba.friction * bb.friction).sqrt()
+            bounce: std.f32.max(ba.bounce, bb.bounce)
+            soft: if ba.im == 0.0 || bb.im == 0.0 { soft_static } else { soft }
+        }
+        for k in 0..m.n {
+            let t = m.pts[k]
+            let ra = t.at.sub(ba.pos)
+            let rb = t.at.sub(bb.pos)
+            let tan = V2.new(-m.normal.y, m.normal.x)
+            let an = ra.cross(m.normal)
+            let bn = rb.cross(m.normal)
+            let at = ra.cross(tan)
+            let bt = rb.cross(tan)
+            let im = ba.im + bb.im
+            let p = Point { ra, rb, id: t.id }
+            p.adj = t.sep - rb.sub(ra).dot(m.normal)
+            p.mass_n = 1.0 / (im + ba.ii * an * an + bb.ii * bn * bn)
+            p.mass_t = 1.0 / (im + ba.ii * at * at + bb.ii * bt * bt)
+            let dvx = bb.vel.x - bb.spin * rb.y - ba.vel.x + ba.spin * ra.y
+            let dvy = bb.vel.y + bb.spin * rb.x - ba.vel.y - ba.spin * ra.x
+            p.approach = dvx * m.normal.x + dvy * m.normal.y
+            if known {
+                for q in 0..w.old[cursor].count {
+                    if w.old[cursor].pts[q].id == t.id {
+                        p.jn = w.old[cursor].pts[q].jn
+                        p.jt = w.old[cursor].pts[q].jt
+                    }
+                }
+            }
+            ct.pts[k] = p
+        }
+        w.contacts.push(ct)
+    }
+}
+
+priv fn World.integrate_velocities(mut w: World, h: f32) {
+    let g = w.gravity.scale(h)
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].im == 0.0 { continue }
+        let keep = 1.0 / (1.0 + h * w.bodies[i].damping)
+        w.bodies[i].vel = w.bodies[i].vel.add(g).scale(keep)
+        w.bodies[i].spin *= keep
+    }
+}
+
+priv fn World.integrate_positions(mut w: World, h: f32) {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.im == 0.0 { continue }
+        let d = b.vel.scale(h)
+        let turn = b.spin * h
+        // One small turn applied to both rotations, then renormalised.
+        let k = 1.0 / (1.0 + turn * turn).sqrt()
+        w.bodies[i].pos = b.pos.add(d)
+        w.bodies[i].dp = b.dp.add(d)
+        w.bodies[i].c = (b.c - b.s * turn) * k
+        w.bodies[i].s = (b.s + b.c * turn) * k
+        w.bodies[i].dc = (b.dc - b.ds * turn) * k
+        w.bodies[i].ds = (b.ds + b.dc * turn) * k
+    }
+}
+
+/// Applies impulse `p` at `ra` on `a` (backwards) and at `rb` on `b`.
+@inline
+priv fn World.push(mut w: World, a: u64, b: u64, ra: V2, rb: V2, p: V2) {
+    let ima = w.bodies[a].im
+    let imb = w.bodies[b].im
+    w.bodies[a].vel = w.bodies[a].vel.sub(p.scale(ima))
+    w.bodies[a].spin -= w.bodies[a].ii * ra.cross(p)
+    w.bodies[b].vel = w.bodies[b].vel.add(p.scale(imb))
+    w.bodies[b].spin += w.bodies[b].ii * rb.cross(p)
+}
+
+priv fn World.warm_contacts(mut w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        for k in 0..c.count {
+            let q = c.pts[k]
+            let p = V2.new(q.jn * c.n.x - q.jt * c.n.y, q.jn * c.n.y + q.jt * c.n.x)
+            w.push(c.a, c.b, q.ra, q.rb, p)
+        }
+    }
+}
+
+priv fn World.solve_contacts(mut w: World, h: f32, use_bias: bool) {
+    let inv_h = 1.0 / h
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        let va = a.vel
+        let vb = b.vel
+        let wa = a.spin
+        let wb = b.spin
+        let shift = b.dp.sub(a.dp)
+        for k in 0..c.count {
+            let q = c.pts[k]
+            // Normal: how far apart are the anchors now?
+            let arm = q.rb.rotate(b.dc, b.ds).sub(q.ra.rotate(a.dc, a.ds))
+            let sep = shift.add(arm).dot(c.n) + q.adj
+            let bias: f32 = 0.0
+            let ms: f32 = 1.0
+            let keep: f32 = 0.0
+            if sep > 0.0 {
+                bias = sep * inv_h
+            } else if use_bias {
+                bias = std.f32.max(c.soft.bias * std.f32.min(sep + SLOP, 0.0), -MAX_PUSH)
+                ms = c.soft.mass
+                keep = c.soft.impulse
+            }
+            let dx = vb.x - wb * q.rb.y - va.x + wa * q.ra.y
+            let dy = vb.y + wb * q.rb.x - va.y - wa * q.ra.x
+            let vn = dx * c.n.x + dy * c.n.y
+            let jn = std.f32.max(q.jn - q.mass_n * ms * (vn + bias) - keep * q.jn, 0.0)
+            let pn = c.n.scale(jn - q.jn)
+            va = va.sub(pn.scale(a.im))
+            wa -= a.ii * q.ra.cross(pn)
+            vb = vb.add(pn.scale(b.im))
+            wb += b.ii * q.rb.cross(pn)
+            // Friction, limited by the normal impulse.
+            let t = V2.new(-c.n.y, c.n.x)
+            let ex = vb.x - wb * q.rb.y - va.x + wa * q.ra.y
+            let ey = vb.y + wb * q.rb.x - va.y - wa * q.ra.x
+            let lim = c.friction * jn
+            let jt = std.f32.clamp(q.jt - q.mass_t * (ex * t.x + ey * t.y), -lim, lim)
+            let pt = t.scale(jt - q.jt)
+            va = va.sub(pt.scale(a.im))
+            wa -= a.ii * q.ra.cross(pt)
+            vb = vb.add(pt.scale(b.im))
+            wb += b.ii * q.rb.cross(pt)
+            w.contacts[i].pts[k].jn = jn
+            w.contacts[i].pts[k].jt = jt
+            w.contacts[i].pts[k].peak = std.f32.max(q.peak, jn)
+        }
+        w.bodies[c.a].vel = va
+        w.bodies[c.a].spin = wa
+        w.bodies[c.b].vel = vb
+        w.bodies[c.b].spin = wb
+    }
+}
+
+/// Bounces are applied once, at the end, from the speed the pair met at.
+priv fn World.bounce_contacts(mut w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.bounce == 0.0 { continue }
+        for k in 0..c.count {
+            let q = c.pts[k]
+            if q.approach > -BOUNCE_MIN || q.peak == 0.0 { continue }
+            let a = w.bodies[c.a]
+            let b = w.bodies[c.b]
+            let dx = b.vel.x - b.spin * q.rb.y - a.vel.x + a.spin * q.ra.y
+            let dy = b.vel.y + b.spin * q.rb.x - a.vel.y - a.spin * q.ra.x
+            let vn = dx * c.n.x + dy * c.n.y
+            let jn = std.f32.max(q.jn - q.mass_n * (vn + c.bounce * q.approach), 0.0)
+            w.contacts[i].pts[k].jn = jn
+            w.push(c.a, c.b, q.ra, q.rb, c.n.scale(jn - q.jn))
+        }
+    }
+}
+
+priv fn World.prepare_joints(mut w: World) {
+    for i in 0..w.bodies.len() {
+        w.bodies[i].dp = V2 {}
+        w.bodies[i].dc = 1.0
+        w.bodies[i].ds = 0.0
+    }
+    for i in 0..w.joints.len() {
+        let j = w.joints[i]
+        let a = w.bodies[j.a]
+        let b = w.bodies[j.b]
+        w.joints[i].ra = j.la.rotate(a.c, a.s)
+        w.joints[i].rb = j.lb.rotate(b.c, b.s)
+        w.joints[i].d0 = b.pos.sub(a.pos)
+    }
+}
+
+/// The rod's impulse is kept along its axis in `imp.x`; a pin's is a plain vector.
+priv fn World.warm_joints(mut w: World) {
+    for i in 0..w.joints.len() {
+        let j = w.joints[i]
+        if !j.on { continue }
+        // A rod turns during the step: a stale direction would add energy.
+        let p = if j.kind == .Pin { j.imp } else { w.gap(j).unit().scale(j.imp.x) }
+        let ra = j.ra.rotate(w.bodies[j.a].dc, w.bodies[j.a].ds)
+        let rb = j.rb.rotate(w.bodies[j.b].dc, w.bodies[j.b].ds)
+        w.push(j.a, j.b, ra, rb, p)
+        if j.bend_hertz > 0.0 {
+            w.bodies[j.a].spin -= w.bodies[j.a].ii * j.twist
+            w.bodies[j.b].spin += w.bodies[j.b].ii * j.twist
+        }
+    }
+}
+
+/// The vector between a joint's two anchors now.
+priv fn World.gap(w: World, j: Joint) -> V2 {
+    let a = w.bodies[j.a]
+    let b = w.bodies[j.b]
+    j.d0.add(b.dp.sub(a.dp)).add(j.rb.rotate(b.dc, b.ds)).sub(j.ra.rotate(a.dc, a.ds))
+}
+
+priv fn V2.unit(a: V2) -> V2 {
+    let l = a.length()
+    if l > 1.0e-6 { a.scale(1.0 / l) } else { V2 {} }
+}
+
+priv fn World.solve_joints(mut w: World, h: f32, use_bias: bool) {
+    for i in 0..w.joints.len() {
+        let j = w.joints[i]
+        if !j.on { continue }
+        let a = w.bodies[j.a]
+        let b = w.bodies[j.b]
+        if a.im + b.im == 0.0 { continue }
+        if j.kind == .Pin && j.bend_hertz > 0.0 {
+            let now = w.turn_between(j.a, j.b).rotate(j.rest.x, -j.rest.y)
+            let soft = Soft.new(j.bend_hertz, j.bend_zeta, h)
+            let speed = b.spin - a.spin + soft.bias * std.f32.atan2(now.y, now.x)
+            let twist = j.twist - soft.mass * speed / (a.ii + b.ii) - soft.impulse * j.twist
+            let d = twist - j.twist
+            w.joints[i].twist = twist
+            w.bodies[j.a].spin -= a.ii * d
+            w.bodies[j.b].spin += b.ii * d
+            a.spin -= a.ii * d
+            b.spin += b.ii * d
+        }
+        let springy = j.hertz < 60.0
+        // A spring is soft on every pass; a rigid joint only while it corrects its position.
+        let sf = if use_bias || springy { Soft.new(j.hertz, j.zeta, h) } else { Soft {} }
+        // Anchors as they are now: light links turn a lot within one step.
+        let ra = j.ra.rotate(a.dc, a.ds)
+        let rb = j.rb.rotate(b.dc, b.ds)
+        let gap = j.d0.add(b.dp.sub(a.dp)).add(rb).sub(ra)
+        let dv = V2.new(
+            b.vel.x - b.spin * rb.y - a.vel.x + a.spin * ra.y,
+            b.vel.y + b.spin * rb.x - a.vel.y - a.spin * ra.x,
+        )
+        let cap = j.max_force * h
+        match j.kind {
+            .Pin => {
+                let k11 = a.im + b.im + a.ii * ra.y * ra.y + b.ii * rb.y * rb.y
+                let k12 = -a.ii * ra.x * ra.y - b.ii * rb.x * rb.y
+                let k22 = a.im + b.im + a.ii * ra.x * ra.x + b.ii * rb.x * rb.x
+                let det = k11 * k22 - k12 * k12
+                if det <= 0.0 { continue }
+                let r = dv.add(gap.scale(sf.bias))
+                let x = (k22 * r.x - k12 * r.y) / det
+                let y = (k11 * r.y - k12 * r.x) / det
+                let next = V2.new(
+                    j.imp.x - sf.mass * x - sf.impulse * j.imp.x,
+                    j.imp.y - sf.mass * y - sf.impulse * j.imp.y,
+                )
+                let size = next.length()
+                if size > cap { next = next.scale(cap / size) }
+                w.joints[i].imp = next
+                w.push(j.a, j.b, ra, rb, next.sub(j.imp))
+            }
+            .Rod | .Rope => {
+                let n = gap.unit()
+                let an = ra.cross(n)
+                let bn = rb.cross(n)
+                let k = a.im + b.im + a.ii * an * an + b.ii * bn * bn
+                let over = gap.length() - j.length
+                let rope = j.kind == .Rope
+                let next = if rope && over < 0.0 {
+                    // Slack: only stop it from passing its full length during this pass.
+                    j.imp.x - (dv.dot(n) + over / h) / k
+                } else {
+                    j.imp.x - sf.mass * (dv.dot(n) + sf.bias * over) / k - sf.impulse * j.imp.x
+                }
+                next = std.f32.clamp(next, -cap, if rope { 0.0 } else { cap })
+                w.joints[i].imp = V2.new(next, 0.0)
+                w.push(j.a, j.b, ra, rb, n.scale(next - j.imp.x))
+            }
+        }
+    }
+}

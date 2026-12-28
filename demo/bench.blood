@@ -1,0 +1,33 @@
+/// Times a settled pyramid and a tumbling pile: `blood run --release demo.bench.main`.
+namespace demo.bench
+
+priv fn v(x: f32, y: f32) -> plasma.V2 { plasma.V2.new(x, y) }
+
+priv fn report(name: str, mut w: plasma.World, steps: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for _ in 0..60 { w.step(1.0 / 60.0) }
+    let t = std.perf.now_ns()
+    for _ in 0..steps { w.step(1.0 / 60.0) }
+    let us = (std.perf.now_ns() - t) / steps / 1000
+    std.sys.Stdio.write_out("$name: ${w.bodies.len()} bodies, ${w.contact_count()} contacts, $us us per step\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = plasma.World.new(v(0.0, -10.0))
+    let _ = p.add_static(plasma.Shape.rect(100.0, 1.0), v(0.0, -1.0), plasma.Material {})
+    for row in 0..45 {
+        for i in 0..(45 - row) {
+            let x = i.to_f32() * 1.05 - (45 - row).to_f32() * 0.525
+            let _ = p.add(plasma.Shape.rect(0.5, 0.5), v(x, 0.5 + row.to_f32()), plasma.Material {})
+        }
+    }
+    report("pyramid", mut p, 300)?
+    let q = plasma.World.new(v(0.0, -10.0))
+    let _ = q.add_static(plasma.Shape.rect(30.0, 1.0), v(0.0, -1.0), plasma.Material {})
+    let _ = q.add_static(plasma.Shape.rect(1.0, 200.0), v(-21.0, 190.0), plasma.Material {})
+    let _ = q.add_static(plasma.Shape.rect(1.0, 200.0), v(21.0, 190.0), plasma.Material {})
+    for i in 0..2000 {
+        let shape = if i % 2 == 0 { plasma.Shape.circle(0.4) } else { plasma.Shape.rect(0.4, 0.4) }
+        let _ = q.add(shape, v((i % 40).to_f32() - 19.5, 1.0 + (i / 40).to_f32()), plasma.Material {})
+    }
+    report("pile", mut q, 300)?
+}

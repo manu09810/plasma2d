@@ -1,0 +1,6 @@
+/// `plasma`: a pure-Blood 2D rigid body physics engine. No capabilities, no FFI, no dependencies.
+Package {
+    name: "plasma"
+    version: "0.1.0"
+    caps: []
+}

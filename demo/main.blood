@@ -1,0 +1,281 @@
+/// Playground window: `blood run --release demo.main`.
+namespace demo
+
+const DT: f32 = 1.0 / 60.0
+const STEP_NS: u64 = 16_666_667
+/// Height of the bars above and below the scene, in points.
+const BAR: f32 = 48.0
+/// How long an explosion's ring lasts, in seconds, and how far it reaches, in metres.
+const RING: f32 = 0.45
+const REACH: f32 = 5.0
+
+const NIGHT: u32 = 0x0b090a
+const PANEL: u32 = 0x1a1416
+const LIFTED: u32 = 0x33262a
+const CREAM: u32 = 0xf5f3f4
+const SOFT: u32 = 0xb8a9ab
+const RED: u32 = 0xba181b
+
+/// Points are in metres, so the window can be any size.
+@derive(Copy, Eq)
+pub enum Msg { Scene(u64), Pause, Again, Boom, BoomAt { x: f32, y: f32 }, Grab { x: f32, y: f32 }, Drag { x: f32, y: f32 }, Drop }
+
+pub struct Game {
+    world: plasma.World
+    scene: u64 = 0
+    paused: bool = false
+    /// The hint goes away once you have grabbed something.
+    learned: bool = false
+    blast: plasma.V2 = plasma.V2 {}
+    /// Seconds since the last explosion.
+    since: f32 = 1.0
+    /// Steps and time measured since the reading below was last shown.
+    seen: u64 = 0
+    spent_ns: u64 = 0
+    shown_us: u64 = 0
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn shaded(c: u32, k: f32) -> ui.Color {
+    let full = rgb(c)
+    ui.Color { r: full.r * k, g: full.g * k, b: full.b * k, a: 1.0 }
+}
+
+/// Draws a triangle given in metres. `zoom` is points per metre.
+priv fn tri(zoom: f32, mut v: ui.View<Msg>, a: plasma.V2, b: plasma.V2, c: plasma.V2, ink: ui.Color, alpha: f32, flags: u32) {
+    let y = TALL * zoom
+    v.tri(ui.engine.tri_solid(a.x * zoom, y - a.y * zoom, b.x * zoom, y - b.y * zoom, c.x * zoom, y - c.y * zoom, ink, alpha, ui.engine.NO_CLIP, flags))
+}
+
+priv fn paint_body(g: Game, zoom: f32, mut v: ui.View<Msg>, i: u64, held: bool) {
+    let b = g.world.bodies[i]
+    if b.ghost { return }
+    let n = g.world.hulls[i].n
+    // The held piece turns cream, whatever its own colour.
+    let tag = if held { CREAM } else { b.tag }
+    let ink = rgb(tag)
+    if n > 0 {
+        // A fan: only its outer edges are smoothed, so the seams don't show.
+        for k in 1..(n - 1) {
+            let flags = (if k > 1 { ui.engine.TRI_SHARP_AB } else { 0 }) | (if k + 2 < n { ui.engine.TRI_SHARP_CA } else { 0 })
+            tri(zoom, mut v, g.world.hulls[i].verts[0], g.world.hulls[i].verts[k], g.world.hulls[i].verts[k + 1], ink, 1.0, flags)
+        }
+        if b.group == CABLE {
+            // Round ends fill the joints, so the links read as one cable.
+            let half = plasma.V2.new(b.c * LINK, b.s * LINK)
+            disc(zoom, mut v, b.pos.add(half), plasma.V2.new(CABLE_R, 0.0), 14, ink, ink)
+            disc(zoom, mut v, b.pos.sub(half), plasma.V2.new(CABLE_R, 0.0), 14, ink, ink)
+        }
+        return
+    }
+    // Two tones, so you can see it roll.
+    let r = g.world.hulls[i].radius
+    disc(zoom, mut v, b.pos, plasma.V2.new(b.c * r, b.s * r), if r > 0.25 { 36 } else { 14 }, ink, shaded(tag, 0.62))
+}
+
+/// A filled circle whose first half, counting from `arm`, is `ink` and the rest `dark`.
+priv fn disc(zoom: f32, mut v: ui.View<Msg>, at: plasma.V2, arm: plasma.V2, parts: u64, ink: ui.Color, dark: ui.Color) {
+    let flags = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+    let turn = std.f32.TAU / parts.to_f32()
+    let c = turn.cos()
+    let s = turn.sin()
+    let from = arm
+    for k in 0..parts {
+        let next = from.rotate(c, s)
+        tri(zoom, mut v, at, at.add(from), at.add(next), if k * 2 < parts { ink } else { dark }, 1.0, flags)
+        from = next
+    }
+}
+
+/// The line from the pointer to the point it pulls.
+priv fn paint_pull(zoom: f32, mut v: ui.View<Msg>, h: plasma.Held) {
+    let d = h.point.sub(h.pointer)
+    let len = d.length()
+    if len > 0.05 {
+        let side = plasma.V2.new(-d.y, d.x).scale(0.025 / len)
+        tri(zoom, mut v, h.pointer.add(side), h.pointer.sub(side), h.point.sub(side), rgb(CREAM), 0.7, ui.engine.TRI_SHARP_CA)
+        tri(zoom, mut v, h.pointer.add(side), h.point.sub(side), h.point.add(side), rgb(CREAM), 0.7, ui.engine.TRI_SHARP_AB)
+    }
+    disc(zoom, mut v, h.pointer, plasma.V2.new(0.09, 0.0), 14, rgb(CREAM), rgb(CREAM))
+}
+
+/// A ring that shows where an explosion was and how far it pushed.
+priv fn paint_ring(zoom: f32, mut v: ui.View<Msg>, at: plasma.V2, since: f32) {
+    let left = 1.0 - since / RING
+    let out = REACH * (1.0 - left * left * left * left)
+    let inner = std.f32.max(out - 0.2 * left, 0.0)
+    let turn = std.f32.TAU / 64.0
+    let from = plasma.V2.new(1.0, 0.0)
+    for _ in 0..64 {
+        let next = from.rotate(turn.cos(), turn.sin())
+        let a = at.add(from.scale(inner))
+        let c = at.add(next.scale(out))
+        tri(zoom, mut v, a, at.add(from.scale(out)), c, rgb(0xffb26b), left, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        tri(zoom, mut v, a, c, at.add(next.scale(inner)), rgb(0xffb26b), left, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC)
+        from = next
+    }
+}
+
+/// `1234` microseconds as `1,23 ms`.
+priv fn millis(us: u64) -> str {
+    let cents = (us % 1000) / 10
+    if cents < 10 { "${us / 1000},0$cents ms" } else { "${us / 1000},$cents ms" }
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, strong: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(rgb(CREAM)), radius: 7.0, pad: ui.Insets.xy(11.0, 7.0)
+        bg: .Some(rgb(if strong { RED } else { LIFTED }))
+        hover_bg: .Some(rgb(if strong { 0xd02125 } else { 0x46343a }))
+        pressed_bg: .Some(rgb(if strong { 0x96110f } else { 0x5a444b }))
+    })
+    v.button_box(key, label, .Hug, .Fixed(30.0), style, move msg)
+}
+
+priv fn scene_bar(g: Game, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(12.0, 9.0) })
+    v.row("scenes", ui.Box { h: .Fixed(BAR), gap: 4.0, align: .Center, style: bar }) { mut v =>
+        for i in 0..4 {
+            let here = i == g.scene
+            let tab = v.style(ui.Style {
+                font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), radius: 7.0, pad: ui.Insets.xy(11.0, 7.0)
+                color: .Some(rgb(if here { CREAM } else { SOFT })), hover_color: .Some(rgb(CREAM))
+                bg: .Some(if here { rgb(LIFTED) } else { ui.Color.clear() })
+                hover_bg: .Some(rgb(LIFTED)), pressed_bg: .Some(rgb(0x46343a))
+            })
+            v.button_box(SCENES[i], SCENES[i], .Hug, .Fixed(30.0), tab, Msg.Scene(i))
+            v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+priv fn action_bar(g: Game, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(12.0, 9.0) })
+    let reading = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(SOFT)) })
+    v.row("actions", ui.Box { h: .Fixed(BAR), gap: 6.0, align: .Center, style: bar }) { mut v =>
+        action(mut v, "pause", if g.paused { "Seguir" } else { "Pausar" }, g.paused, .Pause)
+        action(mut v, "again", "Reiniciar", false, .Again)
+        action(mut v, "boom", "Explotar", false, .Boom)
+        v.space()
+        v.text("reading", "${g.world.moving()} cuerpos, ${millis(g.shown_us)}", reading)
+    }
+}
+
+pub fn draw(g: Game, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    let zoom = std.f32.max(std.f32.min(vw / WIDE, (vh - 2.0 * BAR) / TALL), 1.0)
+    // Lighter than the scene, so a wide window shows where the side walls are.
+    let root = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.col("root", ui.Box { h: .Fill, align: .Center, style: root }) { mut v =>
+        scene_bar(g, mut v)
+        v.space()
+        let stage = v.style(ui.Style { bg: .Some(rgb(NIGHT)), clip_children: true, pad: ui.Insets.all(16.0) })
+        v.col("stage", ui.Box { w: .Fixed(WIDE * zoom), h: .Fixed(TALL * zoom), gap: 3.0, style: stage }) { mut v =>
+            let held = g.world.held()
+            let mine: u64 = if held is .Some(h) { h.body } else { std.u64.MAX }
+            for i in 0..g.world.bodies.len() { paint_body(g, zoom, mut v, i, i == mine) }
+            if held is .Some(h) { paint_pull(zoom, mut v, h) }
+            if g.since < RING { paint_ring(zoom, mut v, g.blast, g.since) }
+            if g.paused || !g.learned {
+                let strong = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(CREAM)) })
+                let soft = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(SOFT)) })
+                v.text("hint", if g.paused { "En pausa" } else { "Arrastrá cualquier pieza" }, strong)
+                v.text("more", if g.paused { "Espacio para seguir" } else { "El clic derecho explota donde apuntes" }, soft)
+            }
+        }
+        v.on_input { move ev =>
+            let x = ev.x * WIDE / ev.rect.w
+            let y = TALL - ev.y * TALL / ev.rect.h
+            match ev.kind {
+                .Down { button, .. } => if button is .Right { .Send(Msg.BoomAt { x, y }) } else { .Send(Msg.Grab { x, y }) }
+                .Move => .Send(Msg.Drag { x, y })
+                .Up { .. } => .Send(Msg.Drop)
+                .Cancel => .Send(Msg.Drop)
+                _ => .Pass
+            }
+        }
+        v.space()
+        action_bar(g, mut v)
+    }
+    for i in 0..4 { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods {}, Msg.Scene(i)) }
+    v.key(.Char { ch: 'r' }, ui.Mods {}, Msg.Again)
+    v.key(.Char { ch: 'e' }, ui.Mods {}, Msg.Boom)
+    v.key(.Space, ui.Mods {}, Msg.Pause)
+}
+
+pub fn on(mut g: Game, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Scene(i) => { g.scene = i; g.restart() }
+        .Again => g.restart()
+        .Pause => { g.paused = !g.paused; g.world.drop_grab() }
+        .Boom => { let at = g.world.middle(); g.explode(at) }
+        .BoomAt { x, y } => g.explode(plasma.V2.new(x, y))
+        .Grab { x, y } => if !g.paused && g.world.grab(plasma.V2.new(x, y)) { g.learned = true }
+        .Drag { x, y } => g.world.drag(plasma.V2.new(x, y))
+        .Drop => g.world.drop_grab()
+    }
+}
+
+priv fn Game.restart(mut g: Game) {
+    g.world = build(g.scene)
+    g.paused = false
+    g.since = 1.0
+}
+
+/// An explosion also resumes: a paused one would look like nothing happened.
+priv fn Game.explode(mut g: Game, at: plasma.V2) {
+    g.paused = false
+    g.blast = at
+    g.since = 0.0
+    g.world.explode(at, REACH, 22.0)
+}
+
+priv fn Game.advance(mut g: Game) {
+    if g.paused { return }
+    let t = std.perf.now_ns()
+    g.world.step(DT)
+    g.spent_ns += std.perf.now_ns() - t
+    g.since += DT
+    g.seen += 1
+    // Twice a second is slow enough to read.
+    if g.seen == 30 || g.shown_us == 0 {
+        g.shown_us = g.spent_ns / g.seen / 1000
+        g.seen = 0
+        g.spent_ns = 0
+    }
+}
+
+/// `demo.main 3 90` opens scene 3 already 90 steps in.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } { play() }
+}
+
+priv fn arg(i: u64) -> u64 needs { std.sys.Env } {
+    let a = std.os.args()
+    if i < a.len() { std.num.parse_u64(a[i]) ?? 0 } else { 0 }
+}
+
+priv fn play() -> u8 needs { std.sys.Env, ui.WindowHost } {
+    let scene = std.num.clamp(arg(0), 1, 4) - 1
+    let g = Game { world: build(scene), scene }
+    for _ in 0..arg(1) { g.advance() }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(4)
+    let last = std.perf.now_ns()
+    let owed: u64 = 0
+    while r.next(mut g, { _, mut sh => sh.window(ui.app.MAIN, "Plasma 2D", WIDE * 44.0, TALL * 44.0 + 2.0 * BAR) }, { _, g, mut v => draw(g, mut v) }, on) {
+        let now = std.perf.now_ns()
+        // Fixed steps, whatever the screen's rate. After a stall, drop the time we can't catch up.
+        owed = std.num.min(owed + (now - last), 4 * STEP_NS)
+        last = now
+        if owed >= STEP_NS {
+            while owed >= STEP_NS { owed -= STEP_NS; g.advance() }
+            r.invalidate(ui.app.MAIN)
+        }
+        r.wake_now()
+    }
+    0
+}

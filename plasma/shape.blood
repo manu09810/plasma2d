@@ -1,0 +1,241 @@
+namespace plasma
+
+/// A 2D vector in metres, y pointing up.
+@derive(Copy, Eq, Show)
+pub struct V2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn V2.new(x: f32, y: f32) -> V2 { V2 { x, y } }
+pub fn V2.add(a: V2, b: V2) -> V2 { V2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn V2.sub(a: V2, b: V2) -> V2 { V2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn V2.scale(a: V2, k: f32) -> V2 { V2 { x: a.x * k, y: a.y * k } }
+pub fn V2.dot(a: V2, b: V2) -> f32 { a.x * b.x + a.y * b.y }
+pub fn V2.cross(a: V2, b: V2) -> f32 { a.x * b.y - a.y * b.x }
+pub fn V2.length(a: V2) -> f32 { (a.x * a.x + a.y * a.y).sqrt() }
+/// `a` rotated by the angle whose cosine and sine are `c` and `s`.
+pub fn V2.rotate(a: V2, c: f32, s: f32) -> V2 { V2 { x: c * a.x - s * a.y, y: s * a.x + c * a.y } }
+
+/// The most corners one convex polygon can have.
+pub const MAX_VERTS: u64 = 8
+
+/// A convex shape: a circle when `n` is 0, else a counter-clockwise polygon of `n` corners.
+/// The same type holds local shapes and their world-space copies (`center` moves with the body).
+@derive(Copy)
+pub struct Shape {
+    pub n: u64 = 0
+    pub radius: f32 = 0.0
+    pub center: V2 = V2 {}
+    pub verts: [V2; 8] = [V2 {}, V2 {}, V2 {}, V2 {}, V2 {}, V2 {}, V2 {}, V2 {}]
+    pub normals: [V2; 8] = [V2 {}, V2 {}, V2 {}, V2 {}, V2 {}, V2 {}, V2 {}, V2 {}]
+}
+
+/// A polygon needs 3 to 8 corners, counter-clockwise, strictly convex, with a positive area.
+pub struct BadPolygon {}
+
+pub fn Shape.circle(radius: f32) -> Shape { Shape { radius } }
+
+pub fn Shape.rect(half_w: f32, half_h: f32) -> Shape {
+    let s = Shape { n: 4, radius: (half_w * half_w + half_h * half_h).sqrt() }
+    s.verts[0] = V2.new(-half_w, -half_h)
+    s.verts[1] = V2.new(half_w, -half_h)
+    s.verts[2] = V2.new(half_w, half_h)
+    s.verts[3] = V2.new(-half_w, half_h)
+    s.normals[0] = V2.new(0.0, -1.0)
+    s.normals[1] = V2.new(1.0, 0.0)
+    s.normals[2] = V2.new(0.0, 1.0)
+    s.normals[3] = V2.new(-1.0, 0.0)
+    s
+}
+
+/// A regular polygon of `n` corners (3 to 8).
+pub fn Shape.regular(n: u64, radius: f32) -> Shape fails { BadPolygon } {
+    let pts: Vec<V2> = []
+    for i in 0..n {
+        let a = std.f32.TAU * i.to_f32() / n.to_f32()
+        pts.push(V2.new(radius * a.cos(), radius * a.sin()))
+    }
+    Shape.polygon(pts)?
+}
+
+/// A convex polygon, moved so that its centre of mass is at the origin.
+pub fn Shape.polygon(pts: [V2]) -> Shape fails { BadPolygon } {
+    let n = pts.len()
+    if n < 3 || n > MAX_VERTS { fail BadPolygon {} }
+    let area: f32 = 0.0
+    let c = V2 {}
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        // Every corner must lie strictly left of every edge it isn't on: convex, simple and CCW.
+        for k in 0..n {
+            if k != i && k != (i + 1) % n && b.sub(a).cross(pts[k].sub(a)) <= 1.0e-7 { fail BadPolygon {} }
+        }
+        let x = a.cross(b)
+        area += 0.5 * x
+        c = c.add(a.add(b).scale(x / 6.0))
+    }
+    if !(area > 1.0e-7) { fail BadPolygon {} }
+    c = c.scale(1.0 / area)
+    let s = Shape { n }
+    for i in 0..n {
+        let e = pts[(i + 1) % n].sub(pts[i])
+        let len = e.length()
+        s.verts[i] = pts[i].sub(c)
+        s.normals[i] = V2.new(e.y / len, -e.x / len)
+        s.radius = std.f32.max(s.radius, s.verts[i].length())
+    }
+    s
+}
+
+pub fn Shape.area(s: Shape) -> f32 {
+    if s.n == 0 { return std.f32.PI * s.radius * s.radius }
+    let a: f32 = 0.0
+    for i in 0..s.n { a += 0.5 * s.verts[i].cross(s.verts[(i + 1) % s.n]) }
+    a
+}
+
+/// Rotational inertia about the centre of mass, for a mass of 1.
+pub fn Shape.unit_inertia(s: Shape) -> f32 {
+    if s.n == 0 { return 0.5 * s.radius * s.radius }
+    let num: f32 = 0.0
+    let den: f32 = 0.0
+    for i in 0..s.n {
+        let a = s.verts[i]
+        let b = s.verts[(i + 1) % s.n]
+        let x = a.cross(b)
+        num += x * (a.dot(a) + a.dot(b) + b.dot(b))
+        den += x
+    }
+    num / (6.0 * den)
+}
+
+/// Whether world point `p` is inside a world-space shape.
+pub fn Shape.contains(s: Shape, p: V2) -> bool {
+    if s.n == 0 { return p.sub(s.center).length() <= s.radius }
+    for i in 0..s.n { if p.sub(s.verts[i]).dot(s.normals[i]) > 0.0 { return false } }
+    true
+}
+
+/// One touching (or nearly touching) point. `sep` is negative when the shapes overlap, and `id`
+/// names the features that made it, so the next step can reuse its impulse.
+@derive(Copy)
+pub struct Touch { pub at: V2 = V2 {}, pub sep: f32 = 0.0, pub id: u32 = 0 }
+
+/// Up to two touches sharing a normal that points from the first shape to the second.
+@derive(Copy)
+pub struct Manifold { pub n: u64 = 0, pub normal: V2 = V2 {}, pub pts: [Touch; 2] = [Touch {}, Touch {}] }
+
+/// The contact between two world-space shapes that are closer than `margin`.
+pub fn collide(a: Shape, b: Shape, margin: f32) -> Manifold {
+    if a.n == 0 && b.n == 0 { return circles(a, b, margin) }
+    if a.n == 0 {
+        let m = poly_circle(b, a, margin)
+        m.normal = m.normal.scale(-1.0)
+        return m
+    }
+    if b.n == 0 { return poly_circle(a, b, margin) }
+    polygons(a, b, margin)
+}
+
+priv fn single(normal: V2, at: V2, sep: f32) -> Manifold {
+    let m = Manifold { n: 1, normal }
+    m.pts[0] = Touch { at, sep, id: 0 }
+    m
+}
+
+priv fn circles(a: Shape, b: Shape, margin: f32) -> Manifold {
+    let d = b.center.sub(a.center)
+    let len = d.length()
+    let sep = len - a.radius - b.radius
+    if sep > margin { return Manifold {} }
+    let n = if len > 1.0e-6 { d.scale(1.0 / len) } else { V2.new(0.0, 1.0) }
+    single(n, a.center.add(n.scale(a.radius + 0.5 * sep)), sep)
+}
+
+priv fn poly_circle(a: Shape, b: Shape, margin: f32) -> Manifold {
+    let edge: u64 = 0
+    let best: f32 = -1.0e30
+    for i in 0..a.n {
+        let d = b.center.sub(a.verts[i]).dot(a.normals[i])
+        if d > best { best = d; edge = i }
+    }
+    if best > b.radius + margin { return Manifold {} }
+    let v1 = a.verts[edge]
+    let e = a.verts[(edge + 1) % a.n].sub(v1)
+    let t = std.f32.clamp(b.center.sub(v1).dot(e) / e.dot(e), 0.0, 1.0)
+    let near = v1.add(e.scale(t))
+    let d = b.center.sub(near)
+    let len = d.length()
+    // A centre inside the polygon (or on its edge) leaves through the nearest face.
+    let n = if best > 1.0e-6 && len > 1.0e-6 { d.scale(1.0 / len) } else { a.normals[edge] }
+    let dist = if best > 1.0e-6 { len } else { best }
+    let sep = dist - b.radius
+    if sep > margin { return Manifold {} }
+    single(n, b.center.sub(n.scale(b.radius + 0.5 * sep)), sep)
+}
+
+@derive(Copy)
+priv struct Axis { edge: u64, sep: f32 }
+
+/// The face of `a` that keeps `b` furthest away.
+priv fn best_axis(a: Shape, b: Shape) -> Axis {
+    let best = Axis { edge: 0, sep: -1.0e30 }
+    for i in 0..a.n {
+        let n = a.normals[i]
+        let v = a.verts[i]
+        let low: f32 = 1.0e30
+        for j in 0..b.n { low = std.f32.min(low, (b.verts[j].x - v.x) * n.x + (b.verts[j].y - v.y) * n.y) }
+        if low > best.sep { best = Axis { edge: i, sep: low } }
+    }
+    best
+}
+
+priv fn polygons(a: Shape, b: Shape, margin: f32) -> Manifold {
+    let aa = best_axis(a, b)
+    if aa.sep > margin { return Manifold {} }
+    let bb = best_axis(b, a)
+    if bb.sep > margin { return Manifold {} }
+    // Prefer `a` unless `b` is clearly better, so the reference face doesn't flicker.
+    if bb.sep > aa.sep + 0.0005 {
+        let m = clip(b, a, bb.edge, margin, 65536)
+        m.normal = m.normal.scale(-1.0)
+        return m
+    }
+    clip(a, b, aa.edge, margin, 0)
+}
+
+/// Clips the face of `inc` that opposes face `edge` of `ref` to that face's width.
+priv fn clip(r: Shape, inc: Shape, edge: u64, margin: f32, tag: u32) -> Manifold {
+    let n = r.normals[edge]
+    let v1 = r.verts[edge]
+    let t = V2.new(-n.y, n.x)
+    let width = r.verts[(edge + 1) % r.n].sub(v1).dot(t)
+    let ie: u64 = 0
+    let low: f32 = 1.0e30
+    for i in 0..inc.n {
+        let d = inc.normals[i].dot(n)
+        if d < low { low = d; ie = i }
+    }
+    let je = (ie + 1) % inc.n
+    let p = inc.verts[ie]
+    let q = inc.verts[je]
+    let tp = p.sub(v1).dot(t)
+    let tq = q.sub(v1).dot(t)
+    // The opposing face runs the other way: `p` is at the far end, `q` at the near one.
+    let span = tp - tq
+    if span < 1.0e-6 || tp < 0.0 || tq > width { return Manifold {} }
+    let m = Manifold { normal: n }
+    let base = tag + edge.to_u32() * 256
+    let far = if tp > width { p.add(q.sub(p).scale((tp - width) / span)) } else { p }
+    let near = if tq < 0.0 { q.add(p.sub(q).scale(-tq / span)) } else { q }
+    let sf = far.sub(v1).dot(n)
+    if sf <= margin {
+        m.pts[m.n] = Touch { at: far.sub(n.scale(0.5 * sf)), sep: sf, id: base + ie.to_u32() * 2 }
+        m.n += 1
+    }
+    let sn = near.sub(v1).dot(n)
+    if sn <= margin {
+        m.pts[m.n] = Touch { at: near.sub(n.scale(0.5 * sn)), sep: sn, id: base + je.to_u32() * 2 + 1 }
+        m.n += 1
+    }
+    m
+}

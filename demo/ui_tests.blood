@@ -1,0 +1,99 @@
+namespace demo.ui_tests
+
+priv fn send(mut g: demo.Game, msg: demo.Msg) {
+    let cmds = ui.Cmds.new<demo.Msg>()
+    demo.on(mut g, msg, mut cmds)
+}
+
+test "pausing, restarting and exploding leave the right state" {
+    let g = demo.Game { world: demo.build(0) }
+    send(mut g, .Pause)
+    assert g.paused
+    // A paused scene can't be grabbed, so the hint stays.
+    let b = g.world.bodies.len() - 1
+    let at = g.world.bodies[b].pos
+    send(mut g, .Grab { x: at.x, y: at.y })
+    assert !g.learned && g.world.held() is .None
+    send(mut g, .Boom)
+    assert !g.paused && g.since == 0.0
+    send(mut g, .Pause)
+    send(mut g, .Scene(3))
+    assert g.scene == 3 && !g.paused
+}
+
+test "grabbing a piece hides the hint and dropping lets go" {
+    let g = demo.Game { world: demo.build(0) }
+    let b = g.world.bodies.len() - 1
+    let at = g.world.bodies[b].pos
+    send(mut g, .Grab { x: at.x, y: at.y })
+    assert g.learned && g.world.held() is .Some(h) && h.body == b
+    send(mut g, .Drop)
+    assert g.world.held() is .None
+}
+
+priv fn apply(mut g: demo.Game, move msg: demo.Msg, move cmds: ui.Cmds<demo.Msg>) -> ui.Cmds<demo.Msg> {
+    demo.on(mut g, move msg, mut cmds)
+    move cmds
+}
+
+/// The real window tree, with real pointer and key events, minus the screen.
+priv fn click(mut w: ui.Scene<demo.Msg>, mut g: demo.Game, id: ui.Id) {
+    let assert .Some(r) = w.rect_of(id)
+    let x = r.x + 0.5 * r.w
+    let y = r.y + 0.5 * r.h
+    w.input_with(mut g, ui.Input.Down { x, y }, demo.draw, apply)
+    w.input_with(mut g, ui.Input.Up { x, y }, demo.draw, apply)
+}
+
+test "every button and key does what it says" {
+    let g = demo.Game { world: demo.build(0) }
+    let w = ui.Scene.open<demo.Msg>(64, 396.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(g, mut sh, text, demo.draw)
+    let bar = ui.key("root").child("actions")
+    click(mut w, mut g, ui.key("root").child("scenes").child("Gelatinas"))
+    assert g.scene == 2
+    let _ = w.step_with(g, mut sh, text, demo.draw)
+    click(mut w, mut g, bar.child("pause"))
+    assert g.paused
+    let _ = w.step_with(g, mut sh, text, demo.draw)
+    click(mut w, mut g, bar.child("again"))
+    assert !g.paused
+    let _ = w.step_with(g, mut sh, text, demo.draw)
+    // Space pauses even right after a click on another button.
+    w.input_with(mut g, ui.Input.Key { key: .Space }, demo.draw, apply)
+    assert g.paused
+    let _ = w.step_with(g, mut sh, text, demo.draw)
+    click(mut w, mut g, bar.child("boom"))
+    assert g.since == 0.0 && !g.paused
+    let _ = w.step_with(g, mut sh, text, demo.draw)
+    w.input_with(mut g, ui.Input.Key { key: .Char { ch: '4' } }, demo.draw, apply)
+    assert g.scene == 3
+}
+
+test "dragging in the window moves the piece under the pointer, at any window size" {
+    let sizes: [(f32, f32); 2] = [(396.0, 800.0), (900.0, 640.0)]
+    for size in sizes {
+        let g = demo.Game { world: demo.build(0) }
+        let w = ui.Scene.open<demo.Msg>(64, size.0, size.1)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(g, mut sh, text, demo.draw)
+        let assert .Some(r) = w.rect_of(ui.key("root").child("stage"))
+        let ball = g.world.bodies.len() - 1
+        let at = g.world.bodies[ball].pos
+        let x = r.x + at.x * r.w / demo.WIDE
+        let y = r.y + (demo.TALL - at.y) * r.h / demo.TALL
+        w.input_with(mut g, ui.Input.Down { x, y }, demo.draw, apply)
+        assert g.world.held() is .Some(h) && h.body == ball
+        w.input_with(mut g, ui.Input.Move { x: x + 20.0, y: y - 10.0 }, demo.draw, apply)
+        let assert .Some(held) = g.world.held()
+        assert (held.pointer.x - at.x - 20.0 * demo.WIDE / r.w).abs() < 0.01
+        assert (held.pointer.y - at.y - 10.0 * demo.WIDE / r.w).abs() < 0.01
+        w.input_with(mut g, ui.Input.Up { x, y }, demo.draw, apply)
+        assert g.world.held() is .None
+    }
+}

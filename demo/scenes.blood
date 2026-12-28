@@ -1,0 +1,136 @@
+namespace demo
+
+/// The scenes are 9 m wide and 16 m tall: a vertical video frame.
+pub const WIDE: f32 = 9.0
+pub const TALL: f32 = 16.0
+pub const SCENES: [str; 4] = ["Demolición", "Reloj de arena", "Gelatinas", "Dominó"]
+
+/// The group of the cable's links, and half a link's length and thickness.
+pub const CABLE: u32 = 1
+pub const LINK: f32 = 0.1
+pub const CABLE_R: f32 = 0.045
+
+const WALL: u32 = 0x765059
+const INKS: [u32; 6] = [0xe5383b, 0xba181b, 0xf5f3f4, 0xff7b54, 0xffb26b, 0xc9404a]
+
+priv fn v(x: f32, y: f32) -> plasma.V2 { plasma.V2.new(x, y) }
+priv fn ink(i: u64) -> u32 { INKS[i % 6] }
+
+priv fn wall(mut w: plasma.World, x: f32, y: f32, hw: f32, hh: f32, angle: f32) {
+    let _ = w.add_static(plasma.Shape.rect(hw, hh), v(x, y), plasma.Material { angle, tag: WALL, friction: 0.5 })
+}
+
+pub fn build(scene: u64) -> plasma.World {
+    let w = plasma.World.new(v(0.0, -10.0))
+    wall(mut w, 4.5, 0.0, 6.0, 0.5, 0.0)
+    wall(mut w, -0.5, 20.0, 0.5, 24.0, 0.0)
+    wall(mut w, 9.5, 20.0, 0.5, 24.0, 0.0)
+    match scene {
+        0 => demolition(mut w)
+        1 => hourglass(mut w)
+        2 => jellies(mut w)
+        _ => dominoes(mut w)
+    }
+    w
+}
+
+/// A chain swings a heavy ball into a tower.
+priv fn demolition(mut w: plasma.World) {
+    for row in 0..18 {
+        for i in 0..3 {
+            let shift = if row % 2 == 0 { 0.0 } else { 0.12 }
+            let at = v(5.3 + shift + i.to_f32() * 0.62, 0.7 + row.to_f32() * 0.4)
+            let _ = w.add(plasma.Shape.rect(0.3, 0.2), at, plasma.Material { tag: ink(row + i) })
+        }
+    }
+    // The swing starts level with the hook, so the cable is taut from the first moment.
+    w.substeps = 8
+    let hook = v(4.5, 9.6)
+    let top = w.add_static(plasma.Shape.circle(0.15), hook, plasma.Material { group: CABLE, tag: WALL })
+    let prev = top
+    let links: u64 = 14
+    for i in 0..links {
+        let x = hook.x - i.to_f32() * 2.0 * LINK
+        let m = plasma.Material { density: 4.0, damping: 0.3, group: CABLE, tag: 0xb1a7a6 }
+        let link = w.add(plasma.Shape.rect(LINK, CABLE_R), v(x - LINK, hook.y), m)
+        let j = w.pin(prev, link, v(x, hook.y))
+        // Between links only: the hook lets the cable swing.
+        if i > 0 { w.joints[j].bend_hertz = 6.0 }
+        prev = link
+    }
+    let length = links.to_f32() * 2.0 * LINK
+    let end = v(hook.x - length, hook.y)
+    let m = plasma.Material { density: 10.0, group: CABLE, tag: 0xe5383b }
+    let ball = w.add(plasma.Shape.circle(0.7), v(end.x - 0.7, end.y), m)
+    let _ = w.pin(prev, ball, end)
+    // The rope joins the same two points as the links, and carries the weight they are too light for.
+    // It is 1% longer, so the links pull tight first and the cable hangs straight.
+    let _ = w.rope(top, ball, hook, end, length * 1.01)
+}
+
+/// Hundreds of small bodies squeeze through a neck.
+priv fn hourglass(mut w: plasma.World) {
+    wall(mut w, 1.6, 8.0, 2.6, 0.12, -0.75)
+    wall(mut w, 7.4, 8.0, 2.6, 0.12, 0.75)
+    for i in 0..420 {
+        let at = v(0.6 + (i % 18).to_f32() * 0.46, 10.6 + (i / 18).to_f32() * 0.46)
+        let m = plasma.Material { tag: ink(i / 18), friction: 0.3, angle: i.to_f32() }
+        let shape = if i % 3 == 0 { plasma.Shape.rect(0.15, 0.15) } else { plasma.Shape.circle(0.18) }
+        let _ = w.add(shape, at, m)
+    }
+}
+
+/// A soft body: a ring of balls sprung to its neighbours and to a hub.
+priv fn jelly(mut w: plasma.World, at: plasma.V2, radius: f32, tag: u32) {
+    let n: u64 = 14
+    let m = plasma.Material { tag, friction: 0.8, density: 1.5 }
+    let hub = w.add(plasma.Shape.circle(radius * 0.35), at, m)
+    let first = hub + 1
+    let size = radius * 0.21
+    for i in 0..n {
+        let a = std.f32.TAU * i.to_f32() / n.to_f32()
+        let p = at.add(v(radius * a.cos(), radius * a.sin()))
+        let b = w.add(plasma.Shape.circle(size), p, m)
+        let _ = w.spring(hub, b, at, p, 3.5, 0.25)
+    }
+    for i in 0..n {
+        let a = first + i
+        let b = first + (i + 1) % n
+        let c = first + (i + 2) % n
+        let _ = w.spring(a, b, w.bodies[a].pos, w.bodies[b].pos, 12.0, 0.5)
+        let _ = w.spring(a, c, w.bodies[a].pos, w.bodies[c].pos, 6.0, 0.5)
+    }
+}
+
+priv fn jellies(mut w: plasma.World) {
+    wall(mut w, 2.0, 9.0, 2.2, 0.12, -0.35)
+    wall(mut w, 7.0, 5.5, 2.2, 0.12, 0.35)
+    for i in 0..5 {
+        let x = if i % 2 == 0 { 2.3 } else { 6.2 }
+        jelly(mut w, v(x, 12.0 + i.to_f32() * 2.6), 0.9 + (i % 3).to_f32() * 0.15, ink(i))
+    }
+}
+
+/// Four shelves of dominoes. Each row pushes a ball off its end, and a ramp sends it into the next.
+priv fn dominoes(mut w: plasma.World) {
+    for s in 0..4 {
+        let right = s % 2 == 1
+        let floor = if s == 0 { 0.5 } else { 0.5 + s.to_f32() * 3.6 }
+        // Distances run from the side the row starts on.
+        if s > 0 { wall(mut w, if right { 4.0 } else { 5.0 }, floor - 0.1, 4.0, 0.1, 0.0) }
+        for i in 0..11 {
+            let u = 1.9 + i.to_f32() * 0.47
+            let m = plasma.Material { tag: ink(s + i / 3), friction: 0.4 }
+            let _ = w.add(plasma.Shape.rect(0.07, 0.6), v(if right { u } else { WIDE - u }, floor + 0.6), m)
+        }
+        if s < 3 { wall(mut w, if right { 0.3 } else { WIDE - 0.3 }, floor + 0.45, 0.75, 0.08, if right { -0.9 } else { 0.9 }) }
+        if s > 0 {
+            // On a pedestal, so the last domino pushes the ball sideways instead of pinning it down.
+            wall(mut w, if right { 7.2 } else { WIDE - 7.2 }, floor + 0.35, 0.2, 0.35, 0.0)
+            let at = v(if right { 7.2 } else { WIDE - 7.2 }, floor + 1.0)
+            let _ = w.add(plasma.Shape.circle(0.3), at, plasma.Material { density: 3.0, tag: 0xf5f3f4 })
+        }
+    }
+    let ball = w.add(plasma.Shape.circle(0.35), v(0.5, 11.7), plasma.Material { density: 3.0, tag: 0xe5383b })
+    w.bodies[ball].vel = v(4.0, 0.0)
+}

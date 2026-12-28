@@ -1,0 +1,31 @@
+namespace demo.tests
+
+test "the wrecking cable never opens at its joints" {
+    let w = demo.build(0)
+    for _ in 0..600 {
+        w.step(1.0 / 60.0)
+        for i in 0..w.joints.len() {
+            let j = w.joints[i]
+            if !(j.kind == .Pin) { continue }
+            let a = w.bodies[j.a]
+            let b = w.bodies[j.b]
+            let open = b.pos.add(j.lb.rotate(b.c, b.s)).sub(a.pos.add(j.la.rotate(a.c, a.s))).length()
+            assert open < 0.03
+        }
+    }
+}
+
+test "the cable swings in a smooth curve, without kinks" {
+    let w = demo.build(0)
+    for _ in 0..60 {
+        w.step(1.0 / 60.0)
+        for i in 0..w.joints.len() {
+            let j = w.joints[i]
+            if j.bend_hertz == 0.0 { continue }
+            let a = w.bodies[j.a]
+            let b = w.bodies[j.b]
+            // The sine of the angle between neighbouring links: under 12 degrees.
+            assert (a.c * b.s - a.s * b.c).abs() < 0.2
+        }
+    }
+}
