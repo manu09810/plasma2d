@@ -1,18 +1,22 @@
 # Plasma 2D
 
-Motor de físicas 2D escrito en [Blood](https://blood-lang.org) puro: sin dependencias, sin C y sin permisos de sistema (`caps: []`).
+A 2D rigid body physics engine written in pure [Blood](https://blood-lang.org). The engine has no dependencies, no C and no system permissions (`caps: []`).
 
-## Usarlo
+## Run it
+
+You need Blood 0.0.25. The demo has only been run on macOS on Apple silicon.
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood run --release demo.main          # demo interactiva, vertical 9:16
-blood run --release demo.main -- 4 90  # escena 4, 90 pasos adelantada
+git clone https://github.com/manu09810/plasma2d && cd plasma2d
+blood run --release demo.main          # interactive demo
+blood run --release demo.main -- 4 90  # scene 4, 90 steps in
 blood run --release demo.bench.main    # benchmark
 blood test                             # tests
 ```
 
-Arrastrá piezas con el mouse; el clic derecho explota donde apuntes. Teclas: `1` a `4` cambian de escena, espacio pausa, `R` reinicia y `E` explota en el centro de las piezas.
+Drag pieces with the mouse, and right-click to set off an explosion. Keys: `1` to `4` switch scenes, space pauses, `R` restarts, and `E` sets off an explosion in the middle of the pieces.
+
+## Use it
 
 ```rust
 let w = plasma.World.new(plasma.V2.new(0.0, -10.0))
@@ -21,26 +25,34 @@ let ball = w.add(plasma.Shape.circle(0.5), plasma.V2.new(0.0, 5.0), plasma.Mater
 w.step(1.0 / 60.0)
 ```
 
-Unidades: metros, kilos y segundos, con el eje y hacia arriba. Usá siempre un paso fijo.
+Units are metres, kilograms and seconds, with y pointing up. Always use a fixed time step.
 
-## Qué tiene
+## Features
 
-- Círculos y polígonos convexos de 3 a 8 vértices, con masa e inercia calculadas.
-- Fricción, rebote, y contactos especulativos para que los cuerpos rápidos no atraviesen paredes.
-- Uniones: `pin` (bisagra, con `bend_hertz` para que resista doblarse), `rod` (barra), `spring` (resorte) y `rope` (soga).
-- Grupos de cuerpos que no chocan entre sí, como los eslabones de una soga.
-- `grab`/`drag`/`drop_grab` para el puntero, `pick` y `explode`.
-- Determinista: la misma entrada da los mismos bits en el mismo binario.
+- Circles and convex polygons with 3 to 8 corners. Mass and inertia are worked out for you.
+- Friction, bounce and damping, with speculative contacts so fast bodies don't pass through walls.
+- Joints: `pin` (a hinge, with `bend_hertz` to resist bending), `rod`, `spring` and `rope`.
+- Groups of bodies that don't collide with each other, such as the links of a rope.
+- `grab`, `drag` and `drop_grab` for the pointer, plus `pick` and `explode`.
+- Deterministic: the same input gives the same bits in the same binary.
 
-## Cómo funciona
+## Speed
 
-`plasma/shape.blood` tiene las formas y la colisión (ejes separadores más recorte). `plasma/world.blood` tiene el paso: sweep-and-prune, contactos que recuerdan su impulso, y 4 subpasos con restricciones blandas.
+On an Apple silicon Mac, a pile of 2,003 bodies with 3,322 contacts takes about 1.8 ms per step on one thread. Run `demo.bench.main` to measure yours.
 
-## Qué falta
+## How it works
 
-- Dormir cuerpos quietos: hoy todos se calculan siempre.
-- Formas cóncavas o compuestas, sensores, máscaras de colisión y raycasts.
-- Varios hilos y SIMD.
-- Una cadena liviana con algo muy pesado se estira: agregale una `rope`.
+`plasma/shape.blood` holds the shapes and collision detection: separating axes, then clipping. `plasma/world.blood` holds the step: sweep and prune, contacts that remember their impulses, and 4 substeps with soft constraints.
 
-Blood es pre-alpha y cambia sin compatibilidad. `workspace.blood` fija la versión 0.0.25.
+## Not there yet
+
+- Sleeping: resting bodies are still simulated on every step.
+- Concave and compound shapes, sensors, collision masks and raycasts.
+- Threads and SIMD.
+- A light chain holding something very heavy stretches. Add a `rope` along it.
+
+Blood is pre-alpha and makes breaking changes. `workspace.blood` pins version 0.0.25.
+
+## License
+
+[MIT](LICENSE)

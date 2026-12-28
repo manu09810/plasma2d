@@ -53,7 +53,7 @@ test "every button and key does what it says" {
     let text = ui.OutlineText {}
     let _ = w.step_with(g, mut sh, text, demo.draw)
     let bar = ui.key("root").child("actions")
-    click(mut w, mut g, ui.key("root").child("scenes").child("Gelatinas"))
+    click(mut w, mut g, ui.key("root").child("scenes").child("Jellies"))
     assert g.scene == 2
     let _ = w.step_with(g, mut sh, text, demo.draw)
     click(mut w, mut g, bar.child("pause"))

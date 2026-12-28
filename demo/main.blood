@@ -117,10 +117,10 @@ priv fn paint_ring(zoom: f32, mut v: ui.View<Msg>, at: plasma.V2, since: f32) {
     }
 }
 
-/// `1234` microseconds as `1,23 ms`.
+/// `1234` microseconds as `1.23 ms`.
 priv fn millis(us: u64) -> str {
     let cents = (us % 1000) / 10
-    if cents < 10 { "${us / 1000},0$cents ms" } else { "${us / 1000},$cents ms" }
+    if cents < 10 { "${us / 1000}.0$cents ms" } else { "${us / 1000}.$cents ms" }
 }
 
 priv fn action(mut v: ui.View<Msg>, key: str, label: str, strong: bool, move msg: Msg) {
@@ -154,11 +154,11 @@ priv fn action_bar(g: Game, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(12.0, 9.0) })
     let reading = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(SOFT)) })
     v.row("actions", ui.Box { h: .Fixed(BAR), gap: 6.0, align: .Center, style: bar }) { mut v =>
-        action(mut v, "pause", if g.paused { "Seguir" } else { "Pausar" }, g.paused, .Pause)
-        action(mut v, "again", "Reiniciar", false, .Again)
-        action(mut v, "boom", "Explotar", false, .Boom)
+        action(mut v, "pause", if g.paused { "Resume" } else { "Pause" }, g.paused, .Pause)
+        action(mut v, "again", "Restart", false, .Again)
+        action(mut v, "boom", "Explode", false, .Boom)
         v.space()
-        v.text("reading", "${g.world.moving()} cuerpos, ${millis(g.shown_us)}", reading)
+        v.text("reading", "${g.world.moving()} bodies, ${millis(g.shown_us)}", reading)
     }
 }
 
@@ -171,8 +171,8 @@ pub fn draw(g: Game, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, align: .Center, style: root }) { mut v =>
         scene_bar(g, mut v)
         v.space()
-        let stage = v.style(ui.Style { bg: .Some(rgb(NIGHT)), clip_children: true, pad: ui.Insets.all(16.0) })
-        v.col("stage", ui.Box { w: .Fixed(WIDE * zoom), h: .Fixed(TALL * zoom), gap: 3.0, style: stage }) { mut v =>
+        let stage = v.style(ui.Style { bg: .Some(rgb(NIGHT)), clip_children: true, pad: ui.Insets.all(12.0) })
+        v.col("stage", ui.Box { w: .Fixed(WIDE * zoom), h: .Fixed(TALL * zoom), style: stage }) { mut v =>
             let held = g.world.held()
             let mine: u64 = if held is .Some(h) { h.body } else { std.u64.MAX }
             for i in 0..g.world.bodies.len() { paint_body(g, zoom, mut v, i, i == mine) }
@@ -181,8 +181,12 @@ pub fn draw(g: Game, mut v: ui.View<Msg>) {
             if g.paused || !g.learned {
                 let strong = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(rgb(CREAM)) })
                 let soft = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(rgb(SOFT)) })
-                v.text("hint", if g.paused { "En pausa" } else { "Arrastrá cualquier pieza" }, strong)
-                v.text("more", if g.paused { "Espacio para seguir" } else { "El clic derecho explota donde apuntes" }, soft)
+                // Pieces can pass behind the text, so it brings its own background.
+                let note = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) })
+                v.col("note", ui.Box { w: .Hug, gap: 3.0, style: note }) { mut v =>
+                    v.text("hint", if g.paused { "Paused" } else { "Drag any piece" }, strong)
+                    v.text("more", if g.paused { "Press space to resume" } else { "Right-click to set off an explosion" }, soft)
+                }
             }
         }
         v.on_input { move ev =>

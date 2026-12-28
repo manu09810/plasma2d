@@ -3,7 +3,7 @@ namespace demo
 /// The scenes are 9 m wide and 16 m tall: a vertical video frame.
 pub const WIDE: f32 = 9.0
 pub const TALL: f32 = 16.0
-pub const SCENES: [str; 4] = ["Demolición", "Reloj de arena", "Gelatinas", "Dominó"]
+pub const SCENES: [str; 4] = ["Demolition", "Hourglass", "Jellies", "Dominoes"]
 
 /// The group of the cable's links, and half a link's length and thickness.
 pub const CABLE: u32 = 1
