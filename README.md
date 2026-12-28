@@ -2,6 +2,10 @@
 
 A 2D rigid body physics engine written in pure [Blood](https://blood-lang.org). The engine has no dependencies, no C and no system permissions (`caps: []`).
 
+![Three demo scenes side by side: a wrecking ball knocks down a tower and an explosion scatters the bricks, dominoes fall shelf by shelf, and soft jellies drop and pile up](docs/demo.gif)
+
+Three of the four demo scenes, at real speed.
+
 ## Run it
 
 You need Blood 0.0.25. The demo has only been run on macOS on Apple silicon.
